@@ -31,9 +31,9 @@ class NexViewModel(app: Application) : AndroidViewModel(app) {
     }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     /** One-shot messages for the snackbar. */
-    val messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val messages = MutableSharedFlow<String>(extraBufferCapacity = 64)
     /** Intents the activity must start (installer permission screen, etc.). */
-    val intents = MutableSharedFlow<Intent>(extraBufferCapacity = 4)
+    val intents = MutableSharedFlow<Intent>(extraBufferCapacity = 64)
 
     fun say(msg: String) { messages.tryEmit(msg) }
 

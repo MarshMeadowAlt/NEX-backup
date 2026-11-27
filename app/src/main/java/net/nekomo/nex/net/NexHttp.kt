@@ -91,7 +91,6 @@ object NexHttp {
         maxBytes: Long = MAX_INDEX_BYTES,
         headers: Map<String, String> = emptyMap(),
         preferCache: Boolean = false,
-        method: String = "GET",
     ): FetchResult = withContext(Dispatchers.IO) {
         val start = System.nanoTime()
         fun elapsed() = (System.nanoTime() - start) / 1_000_000
@@ -102,7 +101,6 @@ object NexHttp {
             fun build(u: String, h: Map<String, String>) = Request.Builder().url(u).apply {
                 h.forEach { (k, v) -> header(k, v) }
                 if (preferCache) cacheControl(CacheControl.Builder().maxStale(7, TimeUnit.DAYS).build())
-                if (method == "HEAD") head()
             }.build()
             // With credentials, follow redirects by hand so headers never reach another host or a cleartext URL.
             val base = client()

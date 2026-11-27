@@ -9,7 +9,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -108,14 +110,23 @@ class NexRepository(private val context: Context, private val db: NexDatabase, v
     /** Keys of operations in progress ("refresh:<id>", "install:<pkg>", "check"). */
     val busy: StateFlow<Set<String>> = _busy.asStateFlow()
 
+    private val busyMutex = Mutex()
+
     private suspend fun <T> busy(key: String, block: suspend () -> T): T {
-        _busy.value = _busy.value + key
+        busyMutex.withLock { _busy.value = _busy.value + key }
         try {
             return block()
         } finally {
-            _busy.value = _busy.value - key
+            busyMutex.withLock { _busy.value = _busy.value - key }
         }
     }
+
+    /** Atomically marks [key] busy; returns false when an operation with this key is already running. */
+    private suspend fun tryBusy(key: String): Boolean = busyMutex.withLock {
+        if (key in _busy.value) false else { _busy.value = _busy.value + key; true }
+    }
+
+    private suspend fun unbusy(key: String) = busyMutex.withLock { _busy.value = _busy.value - key }
 
     fun adapter(id: AppId): IntegrationAdapter = IntegrationRegistry[id]
     fun adapter(id: String): IntegrationAdapter? = AppId.of(id)?.let { IntegrationRegistry[it] }
@@ -227,7 +238,7 @@ class NexRepository(private val context: Context, private val db: NexDatabase, v
     suspend fun refresh(repo: RepositoryEntity): RepositoryEntity = busy("refresh:${repo.id}") {
         withContext(Dispatchers.IO) {
             val ad = adapter(repo.appId) ?: return@withContext repo
-            val res = NexHttp.get(repo.url, preferCache = true)
+            val res = NexHttp.get(repo.url, preferCache = false)
             val updated = when (res) {
                 is FetchResult.Ok -> try {
                     val idx = ad.parseIndex(repo.url, res.body)
@@ -299,20 +310,23 @@ class NexRepository(private val context: Context, private val db: NexDatabase, v
         rows.groupBy { it.appId.name + ":" + it.name.lowercase() }.filterValues { list -> list.map { it.id }.distinct().size > 1 }
 
     suspend fun install(ext: ExtensionEntity, onPermission: (android.content.Intent) -> Unit = {}): InstallOutcome {
-        if ("install:${ext.extId}" in _busy.value) return InstallOutcome.Failure("${ext.name} is already installing")
-        return busy("install:${ext.extId}") {
-        val app = AppId.of(ext.appId) ?: return@busy InstallOutcome.Failure("Unknown app")
+        val busyKey = "install:${ext.extId}"
+        // Check-and-acquire must be atomic, or two concurrent installs of the same
+        // package both pass the guard and start duplicate installer sessions.
+        if (!tryBusy(busyKey)) return InstallOutcome.Failure("${ext.name} is already installing")
+        try {
+        val app = AppId.of(ext.appId) ?: return InstallOutcome.Failure("Unknown app")
         val ad = adapter(app)
-        if (!ad.has(Capability.INSTALL_EXTENSIONS)) return@busy InstallOutcome.Failure("${app.displayName} doesn't let other apps install its extensions")
+        if (!ad.has(Capability.INSTALL_EXTENSIONS)) return InstallOutcome.Failure("${app.displayName} doesn't let other apps install its extensions")
         val repo = db.repositories().get(ext.repoId)
         if (settings.current().blockUntrusted && repo?.trusted != true)
-            return@busy InstallOutcome.Failure("Installs from untrusted repositories are blocked in Settings → Security")
-        val url = ext.downloadUrl ?: return@busy InstallOutcome.Failure("Repository gives no download URL")
+            return InstallOutcome.Failure("Installs from untrusted repositories are blocked in Settings → Security")
+        val url = ext.downloadUrl ?: return InstallOutcome.Failure("Repository gives no download URL")
         // Ask for the unknown-apps permission before downloading, not after.
         if (!ApkInstaller.canInstall(context)) {
             val intent = ApkInstaller.permissionIntent(context)
             onPermission(intent)
-            return@busy InstallOutcome.NeedsPermission(intent)
+            return InstallOutcome.NeedsPermission(intent)
         }
         val before = installed.value.firstOrNull { it.appId == app && it.id == ext.extId }
         val dir = File(context.cacheDir, "apk").apply { mkdirs() }
@@ -322,7 +336,7 @@ class NexRepository(private val context: Context, private val db: NexDatabase, v
         val file = File(dir, "${ext.extId.replace(Regex("[^A-Za-z0-9._-]"), "_")}-${System.nanoTime()}.apk")
         NexHttp.download(url, file)?.let { err ->
             record(ext, before, false, "Download failed: $err")
-            return@busy InstallOutcome.Failure("Download failed: $err")
+            return InstallOutcome.Failure("Download failed: $err")
         }
         val outcome = ApkInstaller.install(context, file, ApkExpectation(ext.extId, ext.versionCode.takeIf { it > 0 }, ext.sha256, ad.extensionFeature))
         file.delete()
@@ -333,7 +347,9 @@ class NexRepository(private val context: Context, private val db: NexDatabase, v
             InstallOutcome.Success -> record(ext, before, true, null)
         }
         scanDevice()
-        outcome
+        return outcome
+        } finally {
+            unbusy(busyKey)
         }
     }
 
@@ -485,13 +501,16 @@ class NexRepository(private val context: Context, private val db: NexDatabase, v
             if (key != null) put(api.keyHeader?.ifBlank { null } ?: "Authorization", if (api.keyHeader.isNullOrBlank()) "Bearer $key" else key)
         }
         suspend fun probe(base: String): FetchResult = NexHttp.get(Urls.resolve(base.trimEnd('/') + "/", api.testPath.trimStart('/')), maxBytes = 2L * 1024 * 1024, headers = headers)
+        // Any HTTP response below 500 means the host answered — POST-only/GraphQL endpoints
+        // legitimately answer GET with a 4xx and are still reachable.
+        fun reachable(r: FetchResult) = r is FetchResult.Ok || (r is FetchResult.HttpError && r.code < 500)
         var res = probe(api.baseUrl)
         var backup = false
-        if (res !is FetchResult.Ok && !api.backupUrl.isNullOrBlank()) {
+        if (!reachable(res) && !api.backupUrl.isNullOrBlank()) {
             val r2 = probe(api.backupUrl)
-            if (r2 is FetchResult.Ok) { res = r2; backup = true }
+            if (reachable(r2)) { res = r2; backup = true }
         }
-        val ok = res is FetchResult.Ok
+        val ok = reachable(res)
         val updated = api.copy(
             lastOk = ok, lastStatus = res.describe() + if (backup) " via backup" else "",
             lastLatencyMs = res.latencyMs, lastChecked = System.currentTimeMillis(), usedBackup = backup,

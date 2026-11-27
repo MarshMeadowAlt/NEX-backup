@@ -116,8 +116,11 @@ private fun MainSettings(vm: NexViewModel, s: Settings, go: (Page) -> Unit) {
         uri ?: return@rememberLauncherForActivityResult
         vm.launch {
             val text = vm.repo.exportBackup(passphrase = pendingPass)
-            withContext(Dispatchers.IO) { context.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) } }
-            vm.say(if (pendingPass.isNullOrEmpty()) "Backup saved (no API keys)" else "Backup saved with encrypted API keys")
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { context.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) } != null }.getOrDefault(false)
+            }
+            vm.say(if (!ok) "Couldn't write the backup file"
+                else if (pendingPass.isNullOrEmpty()) "Backup saved (no API keys)" else "Backup saved with encrypted API keys")
             pendingPass = null
         }
     }
@@ -388,6 +391,10 @@ private fun ApiEditor(vm: NexViewModel, api: ApiEntity, onDismiss: () -> Unit) {
                     val nekApi = remember { vm.repo.adapter(net.nekomo.nex.data.AppId.NEKOMO) }
                     val nekHandoff = remember(api.name) { if (nekApi.isInstalled(context)) nekApi.apiHandoff(context, api.name) else null }
                     if (nekHandoff is net.nekomo.nex.integrations.RepoHandoff.OpenIntent) TextButton(onClick = { vm.intents.tryEmit(nekHandoff.intent) }) { Text("Open in Nekomo") }
+                    if (api.hasKey) TextButton(onClick = {
+                        vm.launch { vm.repo.saveApi(api, ""); vm.say("Stored key removed") }
+                        onDismiss()
+                    }) { Text("Remove key", color = NexBad) }
                     TextButton(onClick = { confirmDelete = true }) { Text("Delete", color = NexBad) }
                 }
             }

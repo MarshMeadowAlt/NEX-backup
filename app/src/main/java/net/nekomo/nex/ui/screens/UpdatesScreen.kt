@@ -51,7 +51,8 @@ fun UpdatesScreen(vm: NexViewModel) {
     var selfNotes by remember { mutableStateOf<net.nekomo.nex.data.SelfUpdate?>(null) }
     val updates = rows.filter { it.hasUpdate }
     val installable = updates.filter { r ->
-        r.latest?.kind == PackageKind.APK.name && vm.repo.adapter(r.appId).has(Capability.INSTALL_EXTENSIONS)
+        r.latest?.kind == PackageKind.APK.name && r.latest?.downloadUrl != null &&
+            vm.repo.adapter(r.appId).has(Capability.INSTALL_EXTENSIONS)
     }
 
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

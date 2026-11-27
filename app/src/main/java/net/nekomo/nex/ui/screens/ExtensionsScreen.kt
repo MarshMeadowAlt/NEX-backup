@@ -145,7 +145,7 @@ fun ExtensionsScreen(vm: NexViewModel) {
                             compat && p != null && r.installed?.compatibility in setOf(Compatibility.OUTDATED_LIB, Compatibility.TOO_NEW, Compatibility.BROKEN) -> Pill("Incompatible", NexBad)
                             r.installed != null -> Pill("Installed", NexGood)
                             (r.latest?.nsfw == true) -> Pill("18+", NexWarn)
-                            else -> Pill(r.latest?.kind?.let { PackageKind.valueOf(it).name } ?: "")
+                            else -> Pill(r.latest?.kind?.let { PackageKind.of(it)?.name } ?: "")
                         }
                     },
                     onClick = { open = r },

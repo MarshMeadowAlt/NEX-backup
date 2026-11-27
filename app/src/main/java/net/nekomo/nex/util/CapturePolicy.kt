@@ -9,6 +9,7 @@ object CapturePolicy {
     private fun prefs(c: Context) = c.getSharedPreferences("capture_policy", Context.MODE_PRIVATE)
     fun allowed(c: Context) = prefs(c).getBoolean("allow", false)
     fun set(c: Context, allow: Boolean) = prefs(c).edit().putBoolean("allow", allow).apply()
+    fun reset(c: Context) = prefs(c).edit().clear().apply()
 
     fun apply(a: Activity) {
         if (allowed(a)) a.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)

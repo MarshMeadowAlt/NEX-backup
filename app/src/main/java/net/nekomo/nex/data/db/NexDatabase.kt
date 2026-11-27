@@ -140,6 +140,8 @@ abstract class NexDatabase : RoomDatabase() {
     companion object {
         const val NAME = "nex.db"
         fun build(context: Context): NexDatabase =
-            Room.databaseBuilder(context, NexDatabase::class.java, NAME).build()
+            Room.databaseBuilder(context, NexDatabase::class.java, NAME)
+                .fallbackToDestructiveMigration()
+                .build()
     }
 }

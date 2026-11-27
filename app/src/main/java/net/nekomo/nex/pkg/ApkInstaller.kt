@@ -104,7 +104,8 @@ object ApkInstaller {
             id
         }
         return try {
-            kotlinx.coroutines.withTimeout(120_000) { deferred.await() }
+            // Generous bound: the user may take minutes on the system confirmation dialog.
+            kotlinx.coroutines.withTimeout(600_000) { deferred.await() }
                 .also { NexLog.i(TAG, "Install ${expect.packageName}: $it") }
         } catch (t: kotlinx.coroutines.TimeoutCancellationException) {
             runCatching { context.packageManager.packageInstaller.abandonSession(sessionId) }

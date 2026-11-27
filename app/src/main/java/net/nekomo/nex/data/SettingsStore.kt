@@ -110,6 +110,7 @@ class SettingsStore(private val context: Context) {
     suspend fun reset() {
         val keep = current()
         context.dataStore.edit { it.clear() }
+        net.nekomo.nex.util.CapturePolicy.reset(context)
         update { it.copy(legalAckVersion = keep.legalAckVersion) }
     }
 }

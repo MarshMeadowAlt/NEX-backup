@@ -51,8 +51,10 @@ class MainActivity : ComponentActivity() {
     private fun handle(intent: Intent?) {
         intent ?: return
         intent.getStringExtra(EXTRA_TAB)?.let { pendingTab.value = it }
+        if (intent.action != Intent.ACTION_VIEW) return
         val data = intent.data
-        if (data?.scheme == "nex" && data.host == "add-repo") data.getQueryParameter("url")?.let { pendingRepoUrl.value = it }
+        // Assign directly so a second add-repo link without ?url clears the stale value.
+        if (data?.scheme == "nex" && data.host == "add-repo") pendingRepoUrl.value = data.getQueryParameter("url")
     }
 
     companion object {

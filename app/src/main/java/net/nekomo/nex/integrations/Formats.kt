@@ -177,10 +177,16 @@ object Formats {
         }
     }
 
-    fun parseCloudStreamRepo(body: ByteArray): CsRepository = try {
-        json.decodeFromString(CsRepository.serializer(), body.decodeToString())
-    } catch (e: Exception) {
-        throw RepoFormatException("Not a valid CloudStream repo.json: ${e.message?.lineSequence()?.firstOrNull()}")
+    fun parseCloudStreamRepo(body: ByteArray): CsRepository {
+        // A bare JSON array here is a plugin list, not a repo.json — say so instead of
+        // failing inside the object parser with a cryptic decode error.
+        if (runCatching { json.parseToJsonElement(body.decodeToString()) }.getOrNull() is JsonArray)
+            throw RepoFormatException("This is a CloudStream plugin list, not a repo.json — add the repository's repo.json URL instead")
+        return try {
+            json.decodeFromString(CsRepository.serializer(), body.decodeToString())
+        } catch (e: Exception) {
+            throw RepoFormatException("Not a valid CloudStream repo.json: ${e.message?.lineSequence()?.firstOrNull()}")
+        }
     }
 
     fun parseCloudStreamPlugins(appId: AppId, body: ByteArray): List<RemoteExtension> =

@@ -40,14 +40,23 @@ abstract class TachiyomiFamilyAdapter : IntegrationAdapter {
 
     override suspend fun parseIndex(url: String, body: ByteArray): RepoIndex = Formats.parseTachiyomi(appId, format, url, body)
 
-    private fun lib(versionName: String): Double? =
-        Versions.libMajorMinor(versionName)?.let { (a, b) -> "$a.$b".toDoubleOrNull() }
+    private fun lib(versionName: String): Pair<Int, Int>? = Versions.libMajorMinor(versionName)
 
     fun compatibility(versionName: String): Pair<Compatibility, String?> {
-        val l = lib(versionName) ?: return Compatibility.UNKNOWN to "Lib version not found in $versionName"
+        val (major, minor) = lib(versionName) ?: return Compatibility.UNKNOWN to "Lib version not found in $versionName"
+        val l = "$major.$minor"
+        // Upstream gates on the integer lib version: the last segment of versionName is the
+        // extension's own version, so "16.2" is lib 16, not a "16.2" lib. The upper bound is a
+        // lib major (Aniyomi supports everything through 16.x); the lower bound keeps its
+        // minor (Mihon requires at least 1.4).
+        val minMajor = libMin.toInt()
+        val minMinor = "$libMin".substringAfter('.', "0").toIntOrNull() ?: 0
+        val maxMajor = libMax.toInt()
         return when {
-            l < libMin -> Compatibility.OUTDATED_LIB to "Lib $l is older than the minimum $libMin supported by ${appId.displayName}"
-            l > libMax -> Compatibility.TOO_NEW to "Lib $l needs a newer ${appId.displayName} (supports up to $libMax)"
+            major < minMajor || (major == minMajor && minor < minMinor) ->
+                Compatibility.OUTDATED_LIB to "Lib $l is older than the minimum $libMin supported by ${appId.displayName}"
+            major > maxMajor ->
+                Compatibility.TOO_NEW to "Lib $l needs a newer ${appId.displayName} (supports up to $libMax)"
             else -> Compatibility.COMPATIBLE to "Lib $l"
         }
     }
