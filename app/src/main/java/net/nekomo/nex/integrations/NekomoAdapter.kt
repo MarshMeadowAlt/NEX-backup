@@ -122,7 +122,7 @@ class NekomoAdapter : IntegrationAdapter {
         const val LATEST_FALLBACK_URL = "https://raw.githubusercontent.com/Nekomo-App/neko-source/main/apks/latest.json"
         const val APK_FALLBACK_BASE = "https://raw.githubusercontent.com/Nekomo-App/neko-source/main/apks/"
         const val RELEASES_API = "https://api.github.com/repos/Nekomo-App/Nekomo/releases?per_page=5"
-        const val OFFICIAL_REPO = "https://raw.githubusercontent.com/Nekomo-App/neko-source/main/repo/index.json"
+        const val OFFICIAL_REPO = "https://nekoxapp.netlify.app/dl/repo/index.json"
 
         /** Package -> channel label, from neko-source apks/README.md. */
         val PACKAGES = linkedMapOf(
