@@ -392,7 +392,7 @@ class NexRepository(private val context: Context, private val db: NexDatabase, v
         val apkUrl: String? = null, val url: String? = null, val sha256: String? = null,
         val size: Long? = null, val notes: String? = null)
 
-    private fun selfUpdateFromHub(url: String): SelfUpdate? {
+    private suspend fun selfUpdateFromHub(url: String): SelfUpdate? {
         val res = NexHttp.get(url) as? FetchResult.Ok ?: return null
         val m = runCatching { Formats.json.decodeFromString(HubManifest.serializer(), res.body.decodeToString()) }.getOrNull() ?: return null
         val apk = (m.apkUrl ?: m.url)?.takeIf { it.startsWith("https://") } ?: return null
