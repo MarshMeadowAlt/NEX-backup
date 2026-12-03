@@ -377,7 +377,8 @@ class NexRepository(private val context: Context, private val db: NexDatabase, v
     private val _selfUpdate = MutableStateFlow<SelfUpdate?>(null)
     val selfUpdate: StateFlow<SelfUpdate?> = _selfUpdate.asStateFlow()
     private val selfReleasesUrl = "https://api.github.com/repos/Nekomo-App/NEX/releases?per_page=10"
-    // Centralized release hub — checked before GitHub so updates survive a GitHub outage.
+    // Centralized release hub — the automatic backup tier whenever GitHub is
+    // unreachable, and the retry download host when a GitHub download fails.
     private val selfHubUrls = listOf(
         "https://nekoxapp.netlify.app/dl/nex/latest.json",
         "https://n3k0-dl.netlify.app/nex/latest.json",
@@ -407,29 +408,44 @@ class NexRepository(private val context: Context, private val db: NexDatabase, v
     /** Looks for a newer NEX release (pre-releases count while NEX is alpha). Debug builds have another package id, so they never self-update. */
     suspend fun checkSelfUpdate(): SelfUpdate? = withContext(Dispatchers.IO) {
         if (BuildConfig.DEBUG) return@withContext null.also { _selfUpdate.value = null }
-        // Release hub first — independent of GitHub; the GitHub release list stays as fallback.
+        // GitHub releases are the primary channel. The centralized release hub
+        // is the automatic backup — and when GitHub does serve the offer, the
+        // hub copy of the same APK becomes the retry URL for a failed download.
+        val res = NexHttp.get(selfReleasesUrl, headers = mapOf("Accept" to "application/vnd.github+json")) as? FetchResult.Ok
+        if (res != null) {
+            val rels = runCatching { Formats.json.decodeFromString(ListSerializer(GhRel.serializer()), res.body.decodeToString()) }.getOrNull()
+            if (rels != null) {
+                val best = rels.filter { !it.draft && it.tag_name != null }.maxWithOrNull { a, b -> net.nekomo.nex.util.Versions.compare(a.tag_name!!, b.tag_name!!) }
+                val u = if (best == null || net.nekomo.nex.util.Versions.compare(best.tag_name!!, BuildConfig.VERSION_NAME) <= 0) null else {
+                    val apk = best.assets.firstOrNull { it.name.endsWith(".apk", true) }
+                    val sums = best.assets.firstOrNull { it.name.equals("SHA256SUMS.txt", true) }
+                    if (apk == null) null else {
+                        val sha = (sums?.let { NexHttp.get(it.browser_download_url) } as? FetchResult.Ok)?.body?.decodeToString()?.lineSequence()
+                            ?.map { it.trim().split(Regex("\\s+")) }?.firstOrNull { it.size >= 2 && it.last().trimStart('*') == apk.name }?.first()?.lowercase()
+                        SelfUpdate(best.tag_name!!.removePrefix("v"), apk.browser_download_url, sha, apk.size.takeIf { it > 0 }, best.body)
+                    }
+                }
+                if (u != null) {
+                    for (hubUrl in selfHubUrls) {
+                        val hub = selfUpdateFromHub(hubUrl)?.takeIf { it.version == u.version }
+                        if (hub != null) {
+                            val out = u.copy(altUrl = hub.apkUrl, sha256 = u.sha256 ?: hub.sha256, size = u.size ?: hub.size)
+                            _selfUpdate.value = out; return@withContext out
+                        }
+                    }
+                    _selfUpdate.value = u
+                    return@withContext u
+                }
+            }
+        } else {
+            log("update", "GitHub unreachable — checking the release hub", "Network error", ok = false)
+        }
         for (u in selfHubUrls) {
             selfUpdateFromHub(u)?.let { _selfUpdate.value = it; return@withContext it }
         }
-        val res = NexHttp.get(selfReleasesUrl, headers = mapOf("Accept" to "application/vnd.github+json")) as? FetchResult.Ok
-        if (res == null) {
-            log("update", "Couldn't check for NEX updates", "Network error", ok = false)
-            return@withContext _selfUpdate.value
-        }
-        val rels = runCatching { Formats.json.decodeFromString(ListSerializer(GhRel.serializer()), res.body.decodeToString()) }.getOrNull()
-            ?: return@withContext _selfUpdate.value
-        val best = rels.filter { !it.draft && it.tag_name != null }.maxWithOrNull { a, b -> net.nekomo.nex.util.Versions.compare(a.tag_name!!, b.tag_name!!) }
-        val u = if (best == null || net.nekomo.nex.util.Versions.compare(best.tag_name!!, BuildConfig.VERSION_NAME) <= 0) null else {
-            val apk = best.assets.firstOrNull { it.name.endsWith(".apk", true) }
-            val sums = best.assets.firstOrNull { it.name.equals("SHA256SUMS.txt", true) }
-            if (apk == null) null else {
-                val sha = (sums?.let { NexHttp.get(it.browser_download_url) } as? FetchResult.Ok)?.body?.decodeToString()?.lineSequence()
-                    ?.map { it.trim().split(Regex("\\s+")) }?.firstOrNull { it.size >= 2 && it.last().trimStart('*') == apk.name }?.first()?.lowercase()
-                SelfUpdate(best.tag_name!!.removePrefix("v"), apk.browser_download_url, sha, apk.size.takeIf { it > 0 }, best.body)
-            }
-        }
-        _selfUpdate.value = u
-        u
+        if (res == null) log("update", "Couldn't check for NEX updates", "no update source reachable", ok = false)
+        _selfUpdate.value = null
+        null
     }
 
     suspend fun installSelfUpdate(u: SelfUpdate, onPermission: (android.content.Intent) -> Unit = {}): InstallOutcome = busy("install:self") {
@@ -455,13 +471,15 @@ class NexRepository(private val context: Context, private val db: NexDatabase, v
 
     @Serializable private data class LatestBuild(val file: String, val flavor: String, val channel: String, val size: Long? = null, val sha256: String? = null, val url: String? = null)
     @Serializable private data class Latest(val version: String, val versionCode: Long, val builds: List<LatestBuild> = emptyList(), val notes: String? = null)
-    @Serializable private data class GhRelease(val tag_name: String? = null, val name: String? = null, val body: String? = null)
+    @Serializable private data class GhRelease(val tag_name: String? = null, val name: String? = null, val body: String? = null,
+        val draft: Boolean = false, val prerelease: Boolean = false, val assets: List<GhAsset> = emptyList())
 
     suspend fun checkAppUpdates(): List<AppUpdate> = withContext(Dispatchers.IO) {
         val installs = apps.value.filter { adapter(it.appId).has(Capability.APP_UPDATES) }
         if (installs.isEmpty()) return@withContext emptyList<AppUpdate>().also { _appUpdates.value = it }
-        // Hub primary → mirror → legacy GitHub manifest; each keeps the same builds[] shape.
-        var res: FetchResult.Ok? = null
+        // Fetch the hub manifest either way — it is the backup channel when
+        // GitHub fails and supplies sha256/fallback URLs when GitHub answers.
+        var latest: Latest? = null
         var apkBase = NekomoAdapter.APK_BASE
         var mirrorBase: String? = NekomoAdapter.APK_MIRROR_BASE
         for ((u, base, mirror) in listOf(
@@ -469,26 +487,41 @@ class NexRepository(private val context: Context, private val db: NexDatabase, v
             Triple(NekomoAdapter.LATEST_MIRROR_URL, NekomoAdapter.APK_MIRROR_BASE, null),
             Triple(NekomoAdapter.LATEST_FALLBACK_URL, NekomoAdapter.APK_FALLBACK_BASE, null),
         )) {
-            val r = NexHttp.get(u) as? FetchResult.Ok
-            if (r != null) { res = r; apkBase = base; mirrorBase = mirror; break }
+            val r = NexHttp.get(u) as? FetchResult.Ok ?: continue
+            latest = runCatching { Formats.json.decodeFromString(Latest.serializer(), r.body.decodeToString()) }.getOrNull()
+            if (latest != null) { apkBase = base; mirrorBase = mirror; break }
         }
-        if (res == null) {
+        // GitHub releases are the primary channel — the newest release carrying
+        // this install's APK wins; the hub manifest covers every other case.
+        val ghRels = (NexHttp.get(NekomoAdapter.RELEASES_API, headers = mapOf("Accept" to "application/vnd.github+json")) as? FetchResult.Ok)
+            ?.let { r -> runCatching { Formats.json.decodeFromString(ListSerializer(GhRelease.serializer()), r.body.decodeToString()) }.getOrNull() }
+        if (latest == null && ghRels == null) {
             log("update", "Couldn't check Nekomo updates", "all sources unreachable", ok = false)
             return@withContext _appUpdates.value
         }
-        val latest = runCatching { Formats.json.decodeFromString(Latest.serializer(), res.body.decodeToString()) }.getOrNull()
-            ?: return@withContext emptyList()
-        // Changelog notes: the manifest carries them; the GitHub release body is best-effort only.
-        val notes = latest.notes ?: (NexHttp.get(NekomoAdapter.RELEASES_API, headers = mapOf("Accept" to "application/vnd.github+json")) as? FetchResult.Ok)
-            ?.let { r -> runCatching { Formats.json.decodeFromString(ListSerializer(GhRelease.serializer()), r.body.decodeToString()) }.getOrNull() }
-            ?.firstOrNull { it.tag_name?.removePrefix("v") == latest.version }?.body
         installs.mapNotNull { app ->
             val (flavor, channel) = NekomoAdapter.buildKey(app.packageName)
-            val b = latest.builds.firstOrNull { it.flavor == flavor && it.channel == channel } ?: return@mapNotNull null
+            val hubBuild = latest?.builds?.firstOrNull { it.flavor == flavor && it.channel == channel }
+            val hubUrl = hubBuild?.let { it.url ?: apkBase + it.file }
+            val hubAlt = hubBuild?.let { mirrorBase?.plus(it.file) }?.takeIf { it != hubUrl }
+            // GitHub first: only stable builds ship release assets there.
+            val ghAssetName = NekomoAdapter.GITHUB_ASSETS[flavor to channel]
+            if (ghRels != null && ghAssetName != null) {
+                val rel = ghRels.filter { !it.draft && it.tag_name != null }
+                    .filter { net.nekomo.nex.util.Versions.compare(it.tag_name!!, app.versionName) > 0 }
+                    .maxWithOrNull { a, b -> net.nekomo.nex.util.Versions.compare(a.tag_name!!, b.tag_name!!) }
+                val asset = rel?.assets?.firstOrNull { it.name == ghAssetName }
+                if (rel != null && asset != null) {
+                    return@mapNotNull AppUpdate(
+                        app, rel.tag_name!!.removePrefix("v"), latest?.versionCode ?: 0,
+                        asset.browser_download_url, hubBuild?.sha256,
+                        asset.size.takeIf { it > 0 } ?: hubBuild?.size, rel.body,
+                        hubUrl ?: hubAlt)
+                }
+            }
+            if (latest == null || hubBuild == null) return@mapNotNull null
             if (latest.versionCode <= app.versionCode) return@mapNotNull null
-            val url = b.url ?: apkBase + b.file
-            val alt = mirrorBase?.let { it + b.file }?.takeIf { it != url }
-            AppUpdate(app, latest.version, latest.versionCode, url, b.sha256, b.size, notes, alt)
+            AppUpdate(app, latest.version, latest.versionCode, hubUrl!!, hubBuild.sha256, hubBuild.size, latest.notes, hubAlt)
         }.also { _appUpdates.value = it }
     }
 

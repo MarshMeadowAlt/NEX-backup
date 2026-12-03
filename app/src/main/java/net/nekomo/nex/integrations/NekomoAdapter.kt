@@ -113,8 +113,13 @@ class NekomoAdapter : IntegrationAdapter {
     }
 
     companion object {
-        // Centralized release hub first; its mirror site hosts the same tree;
-        // GitHub stays as the deepest fallback so nothing breaks if it's gone.
+        // GitHub releases are the primary update channel; the centralized hub
+        // and its mirror site host the same files as the automatic backup, and
+        // the repo's raw manifest is the deepest fallback.
+        val GITHUB_ASSETS = mapOf(
+            ("phone" to "stable") to "app-phone-release.apk",
+            ("tv" to "stable") to "app-tv-release.apk",
+        )
         const val LATEST_URL = "https://nekoxapp.netlify.app/dl/nekomo/latest.json"
         const val LATEST_MIRROR_URL = "https://n3k0-dl.netlify.app/nekomo/latest.json"
         const val APK_BASE = "https://nekoxapp.netlify.app/dl/nekomo/"
