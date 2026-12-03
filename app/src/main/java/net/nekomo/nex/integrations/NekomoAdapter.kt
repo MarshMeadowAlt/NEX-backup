@@ -113,8 +113,14 @@ class NekomoAdapter : IntegrationAdapter {
     }
 
     companion object {
-        const val LATEST_URL = "https://raw.githubusercontent.com/Nekomo-App/neko-source/main/apks/latest.json"
-        const val APK_BASE = "https://raw.githubusercontent.com/Nekomo-App/neko-source/main/apks/"
+        // Centralized release hub first; its mirror site hosts the same tree;
+        // GitHub stays as the deepest fallback so nothing breaks if it's gone.
+        const val LATEST_URL = "https://nekoxapp.netlify.app/dl/nekomo/latest.json"
+        const val LATEST_MIRROR_URL = "https://n3k0-dl.netlify.app/nekomo/latest.json"
+        const val APK_BASE = "https://nekoxapp.netlify.app/dl/nekomo/"
+        const val APK_MIRROR_BASE = "https://n3k0-dl.netlify.app/nekomo/"
+        const val LATEST_FALLBACK_URL = "https://raw.githubusercontent.com/Nekomo-App/neko-source/main/apks/latest.json"
+        const val APK_FALLBACK_BASE = "https://raw.githubusercontent.com/Nekomo-App/neko-source/main/apks/"
         const val RELEASES_API = "https://api.github.com/repos/Nekomo-App/Nekomo/releases?per_page=5"
         const val OFFICIAL_REPO = "https://raw.githubusercontent.com/Nekomo-App/neko-source/main/repo/index.json"
 

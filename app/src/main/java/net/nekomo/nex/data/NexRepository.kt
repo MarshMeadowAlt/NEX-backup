@@ -55,9 +55,9 @@ data class ExtensionRow(
     val duplicateRepos: Boolean get() = offers.map { it.repoId }.distinct().size > 1
 }
 
-data class SelfUpdate(val version: String, val apkUrl: String, val sha256: String?, val size: Long?, val notes: String?)
+data class SelfUpdate(val version: String, val apkUrl: String, val sha256: String?, val size: Long?, val notes: String?, val altUrl: String? = null)
 
-data class AppUpdate(val app: AppInstall, val toVersion: String, val toCode: Long, val apkUrl: String, val sha256: String?, val size: Long?, val notes: String?)
+data class AppUpdate(val app: AppInstall, val toVersion: String, val toCode: Long, val apkUrl: String, val sha256: String?, val size: Long?, val notes: String?, val altUrl: String? = null)
 
 @Serializable
 data class BackupRepo(val appId: String, val url: String, val name: String, val enabled: Boolean, val trusted: Boolean)
@@ -377,10 +377,40 @@ class NexRepository(private val context: Context, private val db: NexDatabase, v
     private val _selfUpdate = MutableStateFlow<SelfUpdate?>(null)
     val selfUpdate: StateFlow<SelfUpdate?> = _selfUpdate.asStateFlow()
     private val selfReleasesUrl = "https://api.github.com/repos/Nekomo-App/NEX/releases?per_page=10"
+    // Centralized release hub — checked before GitHub so updates survive a GitHub outage.
+    private val selfHubUrls = listOf(
+        "https://nekoxapp.netlify.app/dl/nex/latest.json",
+        "https://n3k0-dl.netlify.app/nex/latest.json",
+    )
+
+    /** The mirror hosts the same dl/ tree at its root — hub file URLs rewrite straight across. */
+    private fun mirrorOf(url: String) =
+        url.replace("https://nekoxapp.netlify.app/dl/", "https://n3k0-dl.netlify.app/")
+
+    @Serializable private data class HubManifest(
+        val version: String? = null, val versionName: String? = null, val versionCode: Long = 0,
+        val apkUrl: String? = null, val url: String? = null, val sha256: String? = null,
+        val size: Long? = null, val notes: String? = null)
+
+    private fun selfUpdateFromHub(url: String): SelfUpdate? {
+        val res = NexHttp.get(url) as? FetchResult.Ok ?: return null
+        val m = runCatching { Formats.json.decodeFromString(HubManifest.serializer(), res.body.decodeToString()) }.getOrNull() ?: return null
+        val apk = (m.apkUrl ?: m.url)?.takeIf { it.startsWith("https://") } ?: return null
+        val ver = m.version ?: m.versionName ?: return null
+        val newer = if (m.versionCode > 0) m.versionCode > BuildConfig.VERSION_CODE
+        else net.nekomo.nex.util.Versions.compare(ver, BuildConfig.VERSION_NAME) > 0
+        if (!newer) return null
+        val mirror = mirrorOf(apk)
+        return SelfUpdate(ver, apk, m.sha256, m.size?.takeIf { it > 0 }, m.notes, if (mirror != apk) mirror else null)
+    }
 
     /** Looks for a newer NEX release (pre-releases count while NEX is alpha). Debug builds have another package id, so they never self-update. */
     suspend fun checkSelfUpdate(): SelfUpdate? = withContext(Dispatchers.IO) {
         if (BuildConfig.DEBUG) return@withContext null.also { _selfUpdate.value = null }
+        // Release hub first — independent of GitHub; the GitHub release list stays as fallback.
+        for (u in selfHubUrls) {
+            selfUpdateFromHub(u)?.let { _selfUpdate.value = it; return@withContext it }
+        }
         val res = NexHttp.get(selfReleasesUrl, headers = mapOf("Accept" to "application/vnd.github+json")) as? FetchResult.Ok
         if (res == null) {
             log("update", "Couldn't check for NEX updates", "Network error", ok = false)
@@ -405,7 +435,12 @@ class NexRepository(private val context: Context, private val db: NexDatabase, v
     suspend fun installSelfUpdate(u: SelfUpdate, onPermission: (android.content.Intent) -> Unit = {}): InstallOutcome = busy("install:self") {
         if (u.sha256 == null) return@busy InstallOutcome.Failure("No checksum published; refusing to install")
         val file = File(context.cacheDir, "apk/nex-self.apk")
-        NexHttp.download(u.apkUrl, file)?.let { return@busy InstallOutcome.Failure("Download failed: $it") }
+        var err: String? = null
+        for (src in listOfNotNull(u.apkUrl, u.altUrl)) {
+            err = NexHttp.download(src, file)
+            if (err == null) break
+        }
+        err?.let { return@busy InstallOutcome.Failure("Download failed: $it") }
         val r = ApkInstaller.install(context, file, ApkExpectation(context.packageName, null, u.sha256))
         file.delete()
         if (r is InstallOutcome.NeedsPermission) onPermission(r.settingsIntent)
@@ -418,35 +453,54 @@ class NexRepository(private val context: Context, private val db: NexDatabase, v
 
     // ------------------------------------------------------------------ Nekomo app updates
 
-    @Serializable private data class LatestBuild(val file: String, val flavor: String, val channel: String, val size: Long? = null, val sha256: String? = null)
-    @Serializable private data class Latest(val version: String, val versionCode: Long, val builds: List<LatestBuild> = emptyList())
+    @Serializable private data class LatestBuild(val file: String, val flavor: String, val channel: String, val size: Long? = null, val sha256: String? = null, val url: String? = null)
+    @Serializable private data class Latest(val version: String, val versionCode: Long, val builds: List<LatestBuild> = emptyList(), val notes: String? = null)
     @Serializable private data class GhRelease(val tag_name: String? = null, val name: String? = null, val body: String? = null)
 
     suspend fun checkAppUpdates(): List<AppUpdate> = withContext(Dispatchers.IO) {
         val installs = apps.value.filter { adapter(it.appId).has(Capability.APP_UPDATES) }
         if (installs.isEmpty()) return@withContext emptyList<AppUpdate>().also { _appUpdates.value = it }
-        val res = NexHttp.get(NekomoAdapter.LATEST_URL)
-        if (res !is FetchResult.Ok) {
-            log("update", "Couldn't check Nekomo updates", res.describe(), ok = false)
+        // Hub primary → mirror → legacy GitHub manifest; each keeps the same builds[] shape.
+        var res: FetchResult.Ok? = null
+        var apkBase = NekomoAdapter.APK_BASE
+        var mirrorBase: String? = NekomoAdapter.APK_MIRROR_BASE
+        for ((u, base, mirror) in listOf(
+            Triple(NekomoAdapter.LATEST_URL, NekomoAdapter.APK_BASE, NekomoAdapter.APK_MIRROR_BASE),
+            Triple(NekomoAdapter.LATEST_MIRROR_URL, NekomoAdapter.APK_MIRROR_BASE, null),
+            Triple(NekomoAdapter.LATEST_FALLBACK_URL, NekomoAdapter.APK_FALLBACK_BASE, null),
+        )) {
+            val r = NexHttp.get(u) as? FetchResult.Ok
+            if (r != null) { res = r; apkBase = base; mirrorBase = mirror; break }
+        }
+        if (res == null) {
+            log("update", "Couldn't check Nekomo updates", "all sources unreachable", ok = false)
             return@withContext _appUpdates.value
         }
         val latest = runCatching { Formats.json.decodeFromString(Latest.serializer(), res.body.decodeToString()) }.getOrNull()
             ?: return@withContext emptyList()
-        val notes = (NexHttp.get(NekomoAdapter.RELEASES_API, headers = mapOf("Accept" to "application/vnd.github+json")) as? FetchResult.Ok)
+        // Changelog notes: the manifest carries them; the GitHub release body is best-effort only.
+        val notes = latest.notes ?: (NexHttp.get(NekomoAdapter.RELEASES_API, headers = mapOf("Accept" to "application/vnd.github+json")) as? FetchResult.Ok)
             ?.let { r -> runCatching { Formats.json.decodeFromString(ListSerializer(GhRelease.serializer()), r.body.decodeToString()) }.getOrNull() }
             ?.firstOrNull { it.tag_name?.removePrefix("v") == latest.version }?.body
         installs.mapNotNull { app ->
             val (flavor, channel) = NekomoAdapter.buildKey(app.packageName)
             val b = latest.builds.firstOrNull { it.flavor == flavor && it.channel == channel } ?: return@mapNotNull null
             if (latest.versionCode <= app.versionCode) return@mapNotNull null
-            AppUpdate(app, latest.version, latest.versionCode, NekomoAdapter.APK_BASE + b.file, b.sha256, b.size, notes)
+            val url = b.url ?: apkBase + b.file
+            val alt = mirrorBase?.let { it + b.file }?.takeIf { it != url }
+            AppUpdate(app, latest.version, latest.versionCode, url, b.sha256, b.size, notes, alt)
         }.also { _appUpdates.value = it }
     }
 
     suspend fun installAppUpdate(u: AppUpdate, onPermission: (android.content.Intent) -> Unit = {}): InstallOutcome = busy("install:${u.app.packageName}") {
         if (u.sha256 == null) return@busy InstallOutcome.Failure("No checksum published; refusing to install")
         val file = File(context.cacheDir, "apk/${u.app.packageName}.apk")
-        NexHttp.download(u.apkUrl, file)?.let { return@busy InstallOutcome.Failure("Download failed: $it") }
+        var err: String? = null
+        for (src in listOfNotNull(u.apkUrl, u.altUrl)) {
+            err = NexHttp.download(src, file)
+            if (err == null) break
+        }
+        err?.let { return@busy InstallOutcome.Failure("Download failed: $it") }
         val r = ApkInstaller.install(context, file, ApkExpectation(u.app.packageName, null, u.sha256))
         file.delete()
         if (r is InstallOutcome.NeedsPermission) onPermission(r.settingsIntent)
